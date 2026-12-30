@@ -3,6 +3,7 @@
 # Licensed under the MIT License.
 
 import collections
+import os
 import os.path as pt
 from abc import abstractmethod, ABC
 from typing import List, Tuple
@@ -10,12 +11,17 @@ from typing import List, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
+from tqdm.auto import tqdm
 from fcdd.datasets.bases import GTMapADDataset, ThreeReturnsDataset
 from fcdd.datasets.noise import kernel_size_to_std
 from fcdd.models.bases import BaseNet, ReceptiveNet
 from fcdd.training import balance_labels
 from fcdd.util.logging import colorize as colorize_img, Logger
-from kornia import gaussian_blur2d
+from kornia.filters import gaussian_blur2d
+from fcdd.util.safety import (
+    MAX_CHECKPOINT_BYTES, MAX_EPOCHS, MAX_BATCH_SIZE, bounded_int,
+    bounded_reader, quantile_value,
+)
 from sklearn.metrics import roc_auc_score, roc_curve
 from torch import Tensor
 from torch.optim.lr_scheduler import _LRScheduler
@@ -23,6 +29,19 @@ from torch.optim.optimizer import Optimizer
 from torch.utils.data.dataloader import DataLoader
 from torch.utils.data.dataset import Dataset
 
+def _normalize_device(d):
+    if isinstance(d, int):
+        if d < 0 or not torch.cuda.is_available():
+            return "cpu"
+        n = torch.cuda.device_count()
+        return f"cuda:{d}" if d < n else ("cuda:0" if n > 0 else "cpu")
+    if isinstance(d, str):
+        if d == "cuda":
+            return "cuda:0" if torch.cuda.is_available() else "cpu"
+        return d
+    if isinstance(d, torch.device):
+        return "cpu" if d.type == "cpu" else f"cuda:{(d.index or 0)}"
+    return "cpu"
 
 def safe_concat(tensor_list, dim=0):
     # Initialize an empty list to store batch sizes
@@ -114,13 +133,22 @@ class BaseTrainer(ABC):
         self.sched = sched
         self.train_loader, self.val_loader, self.test_loader = dataset_loaders
         self.logger = logger
-        self.device = device
+        self.device = _normalize_device(device)
+    
+    def _bar(self, iterable, desc:str):
+        total = None
+        try:
+            total = len(iterable)
+        except Exception:
+            pass
+        return tqdm(iterable, total=total, desc=desc, dynamic_ncols=True, mininterval=0.2, leave=False)
 
     def train(self, epochs: int) -> BaseNet:
         """Does epochs many full iteration of the data loader and trains the network with the data using self.loss"""
         self.net = self.net.to(self.device).train()
         for epoch in range(epochs):
-            for n_batch, data in enumerate(self.train_loader):
+            bar = self._bar(self.train_loader, desc=f"Train Epoch {epoch+1}/{epochs}")
+            for n_batch, data in enumerate(bar):
                 inputs, labels = data
                 inputs = inputs.to(self.device)
                 self.opt.zero_grad()
@@ -128,16 +156,10 @@ class BaseTrainer(ABC):
                 loss = self.loss(outputs, inputs, labels)
                 loss.backward()
                 self.opt.step()
-                self.logger.log(
-                    epoch,
-                    n_batch,
-                    len(self.train_loader),
-                    loss,
-                    infoprint="LR {} ID {}".format(
-                        ["{:.0e}".format(p["lr"]) for p in self.opt.param_groups],
-                        str(self.__class__)[8:-2],
-                    ),
-                )
+                try:
+                    bar.set_postfix_str(f"loss {float(loss.detach().mean().cpu()):.4f}")
+                except Exception:
+                    pass
             self.sched.step()
         return self.net
 
@@ -155,13 +177,47 @@ class BaseTrainer(ABC):
 
     def load(self, path: str) -> int:
         """Loads a snapshot of the training state, including network weights"""
-        snapshot = torch.load(path)
+        def _resolve_map_location():
+            env = os.environ.get("FCDD_MAP_LOCATION", "").strip()
+            if env:
+                return env  # 'cpu', 'cuda:0', 'cuda:24'...
+
+            dev = getattr(self, "device", "cpu")
+            n = torch.cuda.device_count()
+            has_gpu = torch.cuda.is_available() and n > 0
+
+            if isinstance(dev, int):
+                if dev < 0:
+                    return "cpu"
+                if has_gpu and 0 <= dev < n:
+                    return f"cuda:{dev}"
+                return "cuda:0" if has_gpu else "cpu"
+
+            if isinstance(dev, str):
+                if dev.startswith("cuda"):
+                    if dev == "cuda":
+                        return "cuda:0" if has_gpu else "cpu"
+                    try:
+                        idx = int(dev.split(":")[1])
+                        return dev if (has_gpu and 0 <= idx < n) else ("cuda:0" if has_gpu else "cpu")
+                    except Exception:
+                        return "cuda:0" if has_gpu else "cpu"
+                return "cpu"
+
+            return "cuda:0" if has_gpu else "cpu"
+
+        with bounded_reader(path, MAX_CHECKPOINT_BYTES) as reader:
+            snapshot = torch.load(reader, map_location=_resolve_map_location(), weights_only=True)
+        if not isinstance(snapshot, dict):
+            raise ValueError('Snapshot must contain a dictionary of training state')
+            
         net_state = snapshot.pop("net", None)
         opt_state = snapshot.pop("opt", None)
         sched_state = snapshot.pop("sched", None)
         epoch = snapshot.pop("epoch", None)
         if net_state is not None and self.net is not None:
             self.net.load_state_dict(net_state)
+            self.net = self.net.to(self.device)
         if opt_state is not None and self.opt is not None:
             self.opt.load_state_dict(opt_state)
         if sched_state is not None and self.sched is not None:
@@ -206,7 +262,7 @@ class BaseADTrainer(BaseTrainer):
         super().__init__(net, opt, sched, dataset_loaders, logger, device, **kwargs)
         self.objective = objective
         self.gauss_std = gauss_std
-        self.quantile = quantile
+        self.quantile = quantile_value(quantile)
         self.resdown = resdown
         self.blur_heatmaps = blur_heatmaps
         self.validation_every_epochs = kwargs.pop("validation_every_epochs", 1)
@@ -246,11 +302,13 @@ class BaseADTrainer(BaseTrainer):
             if the batch size is reduced accordingly (e.g. one half in this example), but can decrease training time.
         :return: the trained network
         """
-        assert 0 < acc_batches and isinstance(acc_batches, int)
+        bounded_int(epochs, 'epochs', 0, MAX_EPOCHS)
+        bounded_int(acc_batches, 'acc_batches', 1, MAX_BATCH_SIZE)
         self.net = self.net.to(self.device).train()
         for epoch in range(epochs):
             acc_data, acc_counter = [], 1
-            for n_batch, data in enumerate(self.train_loader):
+            bar = self._bar(self.train_loader, desc=f"Train Epoch {epoch+1}/{epochs}")
+            for n_batch, data in enumerate(bar):
                 if acc_counter < acc_batches and n_batch < len(self.train_loader) - 1:
                     acc_data.append(data)
                     acc_counter += 1
@@ -303,20 +361,10 @@ class BaseADTrainer(BaseTrainer):
                                 "err_normal": swloss[labels == 0].mean(),
                                 "err_anomalous": swloss[labels != 0].mean(),
                             }
-                    self.logger.log(
-                        epoch,
-                        n_batch,
-                        len(self.train_loader),
-                        loss,
-                        infoprint="LR {} ID {}{}".format(
-                            ["{:.0e}".format(p["lr"]) for p in self.opt.param_groups],
-                            str(self.__class__)[8:-2],
-                            " NCLS {}".format(self.train_loader.dataset.normal_classes)
-                            if hasattr(self.train_loader.dataset, "normal_classes")
-                            else "",
-                        ),
-                        info=info,
-                    )
+                    try:
+                        bar.set_postfix_str(f"loss={float(loss.detach().mean().cpu()):.4f}")
+                    except Exception:
+                        pass
             self.sched.step()
 
             if self.val_loader is not None:
@@ -458,7 +506,8 @@ class BaseADTrainer(BaseTrainer):
         )
         all_gtmaps, all_grads, all_refs = [], [], []
         refs = None
-        for n_batch, data in enumerate(loader):
+        bar = self._bar(loader, desc="VAL gather" if val else "TEST gather")
+        for n_batch, data in enumerate(bar):
             if isinstance(loader.dataset, GTMapADDataset):
                 inputs, labels, gtmaps = data
                 all_gtmaps.append(gtmaps)
@@ -514,18 +563,16 @@ class BaseADTrainer(BaseTrainer):
                 all_grads.append(grads.detach().cpu())
             if refs is not None:
                 all_refs.append(refs.detach().cpu())
-            self.logger.print(
-                "{} {:04d}/{:04d} ID {}{}".format(
-                    "TEST" if not val else "VAL ",
-                    n_batch,
-                    len(loader),
-                    str(self.__class__)[8:-2],
-                    " NCLS {}".format(loader.dataset.normal_classes)
-                    if hasattr(loader.dataset, "normal_classes")
-                    else "",
-                ),
-                fps=True,
-            )
+            if (n_batch % 50) == 0:
+                try:
+                    mean_loss = float(loss.detach().mean().cpu())
+                    ncls = getattr(loader.dataset, "normal_classes", None)
+                    suffix = f"loss {mean_loss:.4f}"
+                    if ncls is not None:
+                        suffix += f" | NCLS {ncls}"
+                except Exception:
+                    pass
+
         all_imgs = torch.cat(all_imgs)
         all_outputs = torch.cat(all_outputs)
         all_gtmaps = torch.cat(all_gtmaps) if len(all_gtmaps) > 0 else None
@@ -587,7 +634,6 @@ class BaseADTrainer(BaseTrainer):
         anomaly_score = self.anomaly_score(loss)
         try:
             grads = self.net.get_grad_heatmap(loss, inputs)
-            print("Grad shape is: ", grads.shape)
         except:
             # Make grads and tensors of 0s with shape of inputs
             # Derive shape from inputs but modify channel dimension
@@ -725,6 +771,24 @@ class BaseADTrainer(BaseTrainer):
         specific_idx: Tuple[List[int], List[int]] = (),
         subdir=".",
     ):
+        if not labels:
+            raise ValueError('Heatmap generation requires labeled samples')
+        bounded_int(show_per_cls, 'show_per_cls', 3, 1024)
+        if any(label not in (0, 1) for label in labels):
+            raise ValueError('Heatmap labels must be 0 or 1')
+        for tensor in (imgs, ascores, gtmaps, grads):
+            if tensor is not None and tensor.shape[0] != len(labels):
+                raise ValueError('Heatmap tensors and labels must have matching lengths')
+        if specific_idx is not None and len(specific_idx) > 0:
+            if len(specific_idx) != 2:
+                raise ValueError('Visualization indices must contain lists for labels 0 and 1')
+            for label, indices in enumerate(specific_idx):
+                if not isinstance(indices, (tuple, list)) or len(indices) > 1024:
+                    raise ValueError('Visualization indices must be lists of at most 1024 positions')
+                for index in indices:
+                    bounded_int(index, 'visualization index', 0, len(labels) - 1)
+                    if labels[index] != label:
+                        raise ValueError('Visualization index does not belong to the requested label')
         minsamples = min(collections.Counter(labels).values())
         lbls = torch.IntTensor(labels)
 
@@ -798,7 +862,7 @@ class BaseADTrainer(BaseTrainer):
                 ]
                 splits = np.array_split(sort, k)
                 idx = [
-                    s[int(n / (k - 1) * len(s)) if n != len(splits) - 1 else -1]
+                    s[int(n / (k - 1) * len(s)) if k > 1 and n != len(splits) - 1 else -1]
                     for n, s in enumerate(splits)
                 ]
                 self.logger.logtxt(
@@ -819,7 +883,7 @@ class BaseADTrainer(BaseTrainer):
                     gtmaps,
                     labels,
                 )
-                if specific_idx is not None and len(specific_idx) > 0:
+                if specific_idx is not None and len(specific_idx) > 0 and specific_idx[l]:
                     self._create_singlerow_heatmaps_picture(
                         specific_idx[l],
                         name,
@@ -1113,10 +1177,11 @@ class BaseADTrainer(BaseTrainer):
         ref = ref if ref is not None else imgs
         imgs.sub_(ref.min())
         ref = ref.sub(ref.min())
-        quantile = ref.reshape(-1).kthvalue(int(qu * ref.reshape(-1).size(0)))[
+        qu = quantile_value(qu)
+        quantile = ref.reshape(-1).kthvalue(max(1, int(qu * ref.numel())))[
             0
         ]  # qu% are below that
-        imgs.div_(quantile)  # (1 - qu)% values will end up being out of scale ( > 1)
+        imgs.div_(quantile.clamp_min(torch.finfo(imgs.dtype).eps))
         plosses = imgs.clamp(0, 1)  # clamp those
         return plosses
 
@@ -1134,11 +1199,12 @@ class BaseADTrainer(BaseTrainer):
                 (...,) + (None,) * (imgs.dim() - 1)
             ]
         )
+        qu = quantile_value(qu)
         quantile = imgs.reshape(imgs.size(0), -1).kthvalue(
-            int(qu * imgs.reshape(imgs.size(0), -1).size(1)), dim=1
+            max(1, int(qu * imgs.reshape(imgs.size(0), -1).size(1))), dim=1
         )[
             0
         ]  # qu% are below that
-        imgs.div_(quantile[(...,) + (None,) * (imgs.dim() - 1)])
+        imgs.div_(quantile.clamp_min(torch.finfo(imgs.dtype).eps)[(...,) + (None,) * (imgs.dim() - 1)])
         imgs = imgs.clamp(0, 1)  # clamp those
         return imgs

@@ -33,7 +33,56 @@ import os
 from fcdd.training.fcdd_refs import FCDDRefsTrainer
 from fcdd.models.fcdd_ref_cnn_224 import FCDD_REF_CNN224_VGG_NOPT
 from fcdd.datasets.image_folder_refs import ADImageRefDataset
+from fcdd.util.io import read_cfg
+from fcdd.util.safety import DEFAULT_OE_LIMIT, confined_path, quantile_value, canonical_root_path
 
+def _dev(device):
+    if isinstance(device,int):
+        if device < 0:
+            return "cpu"
+        if torch.cuda.is_available():
+            n = torch.cuda.device_count()
+            if n > 0 and device < n:
+                return f"cuda:{device}"
+            return "cuda:0"
+        return "cpu"
+    return device 
+
+def _resolve_path(p: str, base_dir: str, explicit=False) -> str:
+    if explicit:
+        path = canonical_root_path(p)
+        if not os.path.isdir(path):
+            raise FileNotFoundError(path)
+        return path
+    if not isinstance(p, str) or not p:
+        raise ValueError('Configuration datadir must be a nonempty path')
+    base_dir = canonical_root_path(base_dir)
+    parts = p.replace('\\', '/').split('/')
+    cur = base_dir
+    data_root = None
+    while True:
+        if os.path.basename(cur) == 'data':
+            data_root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if 'data' in parts:
+        tail = parts[parts.index('data') + 1:]
+        if '..' in tail:
+            raise ValueError('Dataset paths cannot escape the data directory')
+        if data_root is not None:
+            anchored = confined_path(data_root, *tail)
+            if os.path.isdir(anchored):
+                return anchored
+    path = confined_path(data_root or base_dir, p) if os.path.isabs(p) else confined_path(base_dir, p)
+    if os.path.isdir(path):
+        return path
+    raise FileNotFoundError(f'Could not resolve datadir {p!r}; pass an explicit data_dir_path or --datadir')
+
+def _asbool(x) -> bool:
+    return str(x).strip().lower() in ("1", "true", "yes", "y", "on")
 
 def reorder(
     labels: List[int],
@@ -66,29 +115,14 @@ def reorder(
 
 # Load config.txt file from results_path and get everything after { as a dictionary
 def load_config(results_path):
-    config = {}
-    with open(results_path + "config.txt", "r") as f:
-        for line in f:
-            if line.startswith("{"):
-                # Remove the first and last characters
-                line = line[1:-1]
-                line = line.split(",")
-                line = [i.strip() for i in line]
-                line = [i.split(":") for i in line]
-                line = [[i[0].strip(), i[1].strip()] for i in line]
-                # Convert to dictionary
-                config = {i[0]: i[1] for i in line}
-                # Correct double quotes
-                config = {i[1:-1]: config[i] for i in config}
-                config = {i: config[i].replace('"', "") for i in config}
-
-    return config
+    return read_cfg(confined_path(results_path, 'config.txt'))
 
 
 def load_model(config: dict, logger: Logger, device: int = 0):
     """Create trainer from config file"""
+    quantile = quantile_value(config["quantile"])
     if config["net"] == "FCDD_CNN224_VGG_NOPT":
-        net = FCDD_CNN224_VGG_NOPT((3, 224, 224), bias=True).cuda(device=device)
+        net = FCDD_CNN224_VGG_NOPT((3, 224, 224), bias=True).to(_dev(device))
         # Load data and make predictions
         trainer = FCDDTrainer(
             net,
@@ -98,13 +132,13 @@ def load_model(config: dict, logger: Logger, device: int = 0):
             logger,
             config["objective"],
             int(config["gauss_std"]),
-            float(config["quantile"]),
+            quantile,
             64,
-            blur_heatmaps=bool(config["blur_heatmaps"]),
-            device=device,
+            blur_heatmaps=_asbool(config["blur_heatmaps"]),
+            device=_dev(device),
         )
     elif config["net"] == "VGG_BCE_CROP":
-        net = VGG_BCE_CROP((3, 224, 224), bias=True).cuda(device=device)
+        net = VGG_BCE_CROP((3, 224, 224), bias=True).to(_dev(device))
         # Load data and make predictions
         trainer = BCETrainer(
             net,
@@ -114,13 +148,13 @@ def load_model(config: dict, logger: Logger, device: int = 0):
             logger,
             config["objective"],
             int(config["gauss_std"]),
-            float(config["quantile"]),
+            quantile,
             64,
-            blur_heatmaps=bool(config["blur_heatmaps"]),
-            device=device,
+            blur_heatmaps=_asbool(config["blur_heatmaps"]),
+            device=_dev(device),
         )
     elif config["net"] == "VGG_BCE":
-        net = VGG_BCE((3, 224, 224), bias=True).cuda(device=device)
+        net = VGG_BCE((3, 224, 224), bias=True).to(_dev(device))
         # Load data and make predictions
         trainer = BCETrainer(
             net,
@@ -130,14 +164,14 @@ def load_model(config: dict, logger: Logger, device: int = 0):
             logger,
             config["objective"],
             int(config["gauss_std"]),
-            float(config["quantile"]),
+            quantile,
             64,
-            blur_heatmaps=bool(config["blur_heatmaps"]),
-            device=device,
+            blur_heatmaps=_asbool(config["blur_heatmaps"]),
+            device=_dev(device),
         )
 
     elif config["net"] == "CNN224_CROP":
-        net = CNN224_CROP((3, 224, 224), bias=True).cuda(device=device)
+        net = CNN224_CROP((3, 224, 224), bias=True).to(_dev(device))
         # Load data and make predictions
         trainer = HSCTrainer(
             net,
@@ -147,10 +181,10 @@ def load_model(config: dict, logger: Logger, device: int = 0):
             logger,
             config["objective"],
             int(config["gauss_std"]),
-            float(config["quantile"]),
+            quantile,
             64,
-            blur_heatmaps=bool(config["blur_heatmaps"]),
-            device=device,
+            blur_heatmaps=_asbool(config["blur_heatmaps"]),
+            device=_dev(device),
         )
     else:
         raise NotImplementedError("Model {} is not defined yet.".format(config["net"]))
@@ -160,7 +194,8 @@ def load_model(config: dict, logger: Logger, device: int = 0):
 
 def load_model_ref(config: dict, logger: Logger, device: int = 0):
     """Create trainer from config file"""
-    net = FCDD_REF_CNN224_VGG_NOPT((3, 224, 224), bias=True).cuda(device=device)
+    quantile = quantile_value(config["quantile"])
+    net = FCDD_REF_CNN224_VGG_NOPT((3, 224, 224), bias=True).to(_dev(device))
     # Load data and make predictions
     trainer = FCDDRefsTrainer(
         net,
@@ -170,10 +205,10 @@ def load_model_ref(config: dict, logger: Logger, device: int = 0):
         logger,
         config["objective"],
         int(config["gauss_std"]),
-        float(config["quantile"]),
+        quantile,
         64,
-        blur_heatmaps=bool(config["blur_heatmaps"]),
-        device=device,
+        blur_heatmaps=_asbool(config["blur_heatmaps"]),
+        device=_dev(device),
     )
 
     return trainer
@@ -195,15 +230,18 @@ def predict_and_evaluate(
     if data_dir_path is not None:
         config["datadir"] = data_dir_path
 
+    data_root = _resolve_path(config["datadir"], results_path, explicit=data_dir_path is not None)
+    print("[predictor] Dataset directory resolved.")
+
     # Define Dataset
     ds = ADImageFolderDataset(
-        root=config["datadir"],
+        root=data_root,
         normal_class=int(config["normal_class"]),
         preproc=config["preproc"],
         supervise_mode=config["supervise_mode"],
         noise_mode=config["noise_mode"],
         online_supervision=truediv,
-        oe_limit=np.Infinity,
+        oe_limit=DEFAULT_OE_LIMIT,
         logger=logger,
         nominal_label=int(config["nominal_label"]),
     )
@@ -217,7 +255,7 @@ def predict_and_evaluate(
     trainer = load_model(config, logger, device)
 
     map_location = f"cuda:{device}" if torch.cuda.is_available() and isinstance(device, int) else "cpu"
-    trainer.load(results_path + "snapshot.pt")
+    trainer.load(confined_path(results_path, "snapshot.pt"))
 
     trainer.net.eval()
 
@@ -231,7 +269,7 @@ def predict_and_evaluate(
 
     all_anomaly_scores, all_inputs, all_labels, all_upsampled = [], [], [], []
     for inputs, labels in loader:
-        inputs = inputs.cuda(device=device)
+        inputs = inputs.to(_dev(device))
         with torch.no_grad():
             outputs = trainer.net(inputs)
             anomaly_scores = trainer.anomaly_score(
@@ -316,15 +354,18 @@ def predict_and_evaluate_ref(
     if data_dir_path is not None:
         config["datadir"] = data_dir_path
 
+    data_root = _resolve_path(config["datadir"], results_path, explicit=data_dir_path is not None)
+    print("[predictor] Dataset directory resolved.")
+    
     # Define Dataset
     ds = ADImageRefDataset(
-        root=config["datadir"],
+        root=data_root,
         normal_class=int(config["normal_class"]),
         preproc=config["preproc"],
         supervise_mode=config["supervise_mode"],
         noise_mode=config["noise_mode"],
         online_supervision=truediv,
-        oe_limit=np.Infinity,
+        oe_limit=DEFAULT_OE_LIMIT,
         logger=logger,
         nominal_label=int(config["nominal_label"]),
     )
@@ -336,7 +377,7 @@ def predict_and_evaluate_ref(
         d_test = ds.train_set
 
     trainer = load_model_ref(config, logger, device)
-    trainer.load(results_path + "snapshot.pt")
+    trainer.load(confined_path(results_path, "snapshot.pt"))
     trainer.net.eval()
 
     all_fnames = d_test.ref_df["Actual"]
@@ -350,8 +391,8 @@ def predict_and_evaluate_ref(
 
     all_anomaly_scores, all_inputs, all_labels, all_upsampled = [], [], [], []
     for inputs, labels, refs in loader:
-        inputs = inputs.cuda(device=device)
-        refs = refs.cuda(device=device)
+        inputs = inputs.to(_dev(device))
+        refs = refs.to(_dev(device))
 
         with torch.no_grad():
             outputs, outputs_ref = trainer.net(inputs, refs)
@@ -425,15 +466,18 @@ def predict_and_evaluate_bce(
     if data_dir_path is not None:
         config["datadir"] = data_dir_path
 
+    data_root = _resolve_path(config["datadir"], results_path, explicit=data_dir_path is not None)
+    print("[predictor] Dataset directory resolved.")
+    
     # Define Dataset
     ds = ADImageFolderDataset(
-        root=config["datadir"],
+        root=data_root,
         normal_class=int(config["normal_class"]),
         preproc=config["preproc"],
         supervise_mode=config["supervise_mode"],
         noise_mode=config["noise_mode"],
         online_supervision=truediv,
-        oe_limit=np.Infinity,
+        oe_limit=DEFAULT_OE_LIMIT,
         logger=logger,
         nominal_label=int(config["nominal_label"]),
     )
@@ -445,10 +489,10 @@ def predict_and_evaluate_bce(
         d_test = ds.train_set
 
     trainer = load_model(config, logger, device)
-    trainer.load(results_path + "snapshot.pt")
+    trainer.load(confined_path(results_path, "snapshot.pt"))
 
     # Send trainer net to device 1 using .to
-    trainer.net.to(device).eval()
+    trainer.net.to(_dev(device)).eval()
 
     # # Make predictions
     all_fnames = [i[0].split("/")[-1].split(".")[0] for i in d_test.dataset.imgs]
@@ -532,15 +576,18 @@ def predict_and_evaluate_hsc(
     if data_dir_path is not None:
         config["datadir"] = data_dir_path
 
+    data_root = _resolve_path(config["datadir"], results_path, explicit=data_dir_path is not None)
+    print("[predictor] Dataset directory resolved.")
+    
     # Define Dataset
     ds = ADImageFolderDataset(
-        root=config["datadir"],
+        root=data_root,
         normal_class=int(config["normal_class"]),
         preproc=config["preproc"],
         supervise_mode=config["supervise_mode"],
         noise_mode=config["noise_mode"],
         online_supervision=truediv,
-        oe_limit=np.Infinity,
+        oe_limit=DEFAULT_OE_LIMIT,
         logger=logger,
         nominal_label=int(config["nominal_label"]),
     )
@@ -552,7 +599,7 @@ def predict_and_evaluate_hsc(
         d_test = ds.train_set
 
     trainer = load_model(config, logger, device)
-    trainer.load(results_path + "snapshot.pt")
+    trainer.load(confined_path(results_path, "snapshot.pt"))
     trainer.net.eval()
 
     # # Make predictions
